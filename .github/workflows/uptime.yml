@@ -1,0 +1,75 @@
+name: Twice-daily website checks
+
+on:
+  schedule:
+    - cron: '17 2,14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: site-uptime-monitor
+  cancel-in-progress: false
+
+jobs:
+  uptime:
+    if: github.repository == 'susanbuchanan-75287/site-uptime-monitor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Check monitoring logic
+        run: node --test check-sites.test.cjs notify-issues.test.cjs
+      - name: Check both websites
+        id: checks
+        continue-on-error: true
+        run: node check-sites.cjs
+      - name: Open failure issues or close recovered issues
+        if: always() && steps.checks.outcome != 'skipped'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { updateIssues } = require('./notify-issues.cjs');
+            const report = JSON.parse(fs.readFileSync('report.json', 'utf8'));
+            await updateIssues({
+              github,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              report,
+              runUrl: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+      - name: Record monthly heartbeat to keep the schedule active
+        if: always()
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        with:
+          script: |
+            const fs = require('node:fs');
+            const now = new Date();
+            const period = now.toISOString().slice(0, 7);
+            const previous = JSON.parse(fs.readFileSync('heartbeat.json', 'utf8'));
+            if (previous.period !== period) {
+              const { data } = await github.rest.repos.getContent({
+                owner: context.repo.owner, repo: context.repo.repo, path: 'heartbeat.json'
+              });
+              const content = JSON.stringify({ period, verifiedUtc: now.toISOString() }, null, 2) + '\n';
+              await github.rest.repos.createOrUpdateFileContents({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: 'heartbeat.json',
+                branch: 'main',
+                sha: data.sha,
+                content: Buffer.from(content).toString('base64'),
+                message: 'chore: record monthly monitoring heartbeat\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: c23f11e9-03bb-4895-8fa8-342e8b22f6bc'
+              });
+            }
+      - name: Report failed website checks
+        if: always() && steps.checks.outcome == 'failure'
+        run: exit 1
